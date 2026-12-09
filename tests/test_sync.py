@@ -18,6 +18,7 @@ from nlnet_rfp_recorder.sync import (
     TIME_RECORD,
     Remote,
     Sync,
+    SyncError,
     apply_entries,
     export_entries,
     read_file,
@@ -876,6 +877,76 @@ def test_a_broken_clone_is_cloned_anew(repository, tmp_path):
 
     assert (tmp_path / "work" / ".git").is_dir()
     assert not (tmp_path / "work" / "junk").exists()
+
+
+def _damage_clone(work: Path) -> None:
+    """Empty every object file, as when the computer went off while git
+    wrote them."""
+    objects = [
+        path for path in (work / ".git" / "objects").glob("??/*") if path.is_file()
+    ]
+    assert objects
+    for path in objects:
+        # A new empty file: a local clone shares the old one with the
+        # repository by hard link.
+        path.unlink()
+        path.write_bytes(b"")
+
+
+def test_a_damaged_clone_is_cloned_anew_when_pulling(repository, tmp_path):
+    link_uuid = _new_uuid()
+    _other_computer_pushes(repository, tmp_path, [_link_entry(link_uuid, LATER)])
+    sync = Sync(interactive=False)
+    sync.pull()
+    _damage_clone(tmp_path / "work")
+    _other_computer_pushes(
+        repository,
+        tmp_path,
+        [_link_entry(link_uuid, "2026-06-01T00:00:00.000Z", url="https://x.org/2")],
+    )
+
+    sync.pull()
+
+    assert Link.objects.get(uuid=link_uuid).url == "https://x.org/2"
+    assert not sync.git.is_damaged()
+
+
+def test_a_damaged_clone_is_cloned_anew_when_pushing(repository, tmp_path):
+    sync = Sync(interactive=False)
+    _record()
+    sync.push()
+    _damage_clone(tmp_path / "work")
+    _record("https://github.com/o/r/issues/2")
+
+    assert sync.push()
+
+    pushed = _git("-C", str(repository), "show", f"main:{sync.file_name}")
+    assert "issues/2" in pushed
+
+
+def test_a_failing_git_does_not_clone_a_sound_clone_anew(repository, tmp_path):
+    sync = Sync(interactive=False)
+    sync.pull()
+    marker = tmp_path / "work" / ".git" / "marker"
+    marker.write_text("still the same clone")
+    sync.git.url = str(tmp_path / "missing.git")
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path / "work"),
+            "remote",
+            "set-url",
+            "origin",
+            sync.git.url,
+        ],
+        check=True,
+    )
+
+    with pytest.raises(SyncError):
+        sync.fetch()
+
+    assert marker.exists()
 
 
 def test_an_empty_database_gets_everything(repository, tmp_path):

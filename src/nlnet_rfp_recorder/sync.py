@@ -836,11 +836,26 @@ class Git:
     def ensure(self) -> None:
         """Clone the repository next to the database. A clone of another
         repository (the URL changed) or a broken one is cloned anew - it
-        only holds what is in a repository or comes from the database."""
+        only holds what is in a repository or comes from the database.
+        A clone that git cannot read is found when git fails (see
+        Sync._repairing)."""
         if (self.path / ".git").is_dir():
             remote = self.run("remote", "get-url", "origin", check=False)
             if remote.returncode == 0 and remote.stdout.strip() == self.url:
                 return
+        self.clone_anew()
+
+    def is_damaged(self) -> bool:
+        """Whether git lost objects of the clone - e.g. an empty object
+        file, when the computer went off while git wrote it."""
+        if not (self.path / ".git").is_dir():
+            return False
+        fsck = self.run(
+            "fsck", "--connectivity-only", "--no-dangling", "--no-progress", check=False
+        )
+        return fsck.returncode != 0
+
+    def clone_anew(self) -> None:
         if self.path.exists():
             shutil.rmtree(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -927,17 +942,34 @@ class Sync:
         """The computers that have a file in the repository."""
         return [path.stem for path in self.files()]
 
+    def _repairing(self, step: Callable[[], Any]) -> Any:
+        """Run a step; if git failed because the clone is damaged, clone
+        it anew and run the step again. Nothing is lost: the clone holds
+        what is in the repository, and what this computer has not pushed
+        yet is written from the database before every push."""
+        try:
+            return step()
+        except SyncError:
+            if not self.git.is_damaged():
+                raise
+        self.git.clone_anew()
+        return step()
+
     def fetch(self) -> None:
         """The network part of a pull - it does not touch the database,
         so it can run in another thread."""
-        self.git.ensure()
-        self.git.fetch()
+
+        def fetch() -> None:
+            self.git.ensure()
+            self.git.fetch()
+
+        self._repairing(fetch)
 
     def import_fetched(self) -> ImportResult:
         """Take the others' changes from what fetch() got."""
         from django.db import transaction
 
-        self.git.reset_to_remote()
+        self._repairing(self.git.reset_to_remote)
         with transaction.atomic():
             return apply_entries(Remote.read(self.files()))
 
@@ -948,6 +980,9 @@ class Sync:
     def push(self) -> bool:
         """Write this computer's file, commit and push it. Returns
         whether anything was pushed."""
+        return self._repairing(self._push)
+
+    def _push(self) -> bool:
         from nlnet_rfp_recorder.timetracking.models import SyncDeletion
 
         self.git.ensure()
